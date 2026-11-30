@@ -11,7 +11,8 @@ Example:
 Splits are image-disjoint, not class-disjoint: this measures few-shot adaptation
 within each dataset, NOT generalization to unseen classes. The two-class malaria
 set uses 2-way 1-shot and 2-way 5-shot episodes, even with --dataset all; other
-sets use --way and --shots.
+sets use --way and --shots. Training completes every epoch for one shot count
+before moving to the next shot count, then to the next dataset.
 """
 
 import argparse
@@ -45,8 +46,8 @@ def arguments():
     p.add_argument("--dataset", choices=("all", *DATASETS), default="all")
     p.add_argument("--way", type=int, default=5, help="Classes per episode for non-malaria datasets")
     p.add_argument("--shots", type=int, nargs="+", default=[1, 5],
-                   help="Shot counts for non-malaria datasets (malaria always uses 1 and 5)")
-    p.add_argument("--epochs", type=int, default=10)
+                   help="Shot counts for non-malaria datasets, trained in ascending order (malaria always uses 1 and 5)")
+    p.add_argument("--epochs", type=int, default=10, help="Epochs per dataset and shot count")
     p.add_argument("--episodes-per-epoch", type=int, default=100)
     p.add_argument("--eval-episodes", type=int, default=30, help="Episodes per dataset and shot count")
     p.add_argument("--lr", type=float, default=1e-3)
@@ -296,51 +297,53 @@ def main():
         way: FewShotGCN(way, args.neighbors, not args.no_pretrained, args.train_backbone).to(device)
         for way in {way for way, _ in configurations.values()}
     }
-    optimizers = {
-        way: torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
-        for way, model in models.items()
-    }
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    best, checkpoint = -1.0, args.output_dir / "best.pt"
-    names = list(datasets)
     print(f"Device: {device} | dataset root: {args.data_root.resolve()}", flush=True)
-    for epoch in range(1, args.epochs + 1):
-        for model in models.values():
-            model.train()
-        total_loss = correct = 0
-        for _ in range(args.episodes_per_epoch):
-            dataset_name = rng.choice(names)
-            way, shots = configurations[dataset_name]
-            shot = rng.choice(shots)
-            images, labels, target = make_episode(datasets[dataset_name]["train"], way, shot, rng, transform)
-            model = models[way]
-            optimizer = optimizers[way]
-            optimizer.zero_grad(set_to_none=True)
-            logits = model(images.to(device), labels.to(device))
-            loss = F.cross_entropy(logits.unsqueeze(0), torch.tensor([target], device=device))
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
-            correct += logits.argmax().item() == target
-        val = evaluate(models, datasets, configurations, args.eval_episodes,
-                       args.seed, transform, device, "val")
-        mean_val = sum(val.values()) / len(val)
-        print(f"Epoch {epoch}/{args.epochs} | train loss {total_loss / args.episodes_per_epoch:.4f} "
-              f"| train acc {correct / args.episodes_per_epoch:.1%} | mean val acc {mean_val:.1%}", flush=True)
-        show_results("val", val)
-        if mean_val > best:
-            best = mean_val
-            torch.save({"model_state_dicts": {way: model.state_dict() for way, model in models.items()},
-                        "configurations": configurations, "neighbors": args.neighbors, "epoch": epoch,
-                        "dataset_names": names, "pretrained": not args.no_pretrained}, checkpoint)
-    # Load only tensors/primitive metadata from our own checkpoint, never from untrusted sources.
-    states = torch.load(checkpoint, map_location=device, weights_only=True)["model_state_dicts"]
-    for way, model in models.items():
-        model.load_state_dict(states[way])
-    test = evaluate(models, datasets, configurations, args.eval_episodes,
-                    args.seed, transform, device, "test")
-    print(f"Best checkpoint: {checkpoint} (mean val acc {best:.1%})")
-    show_results("test", test)
+    for dataset_name, splits in datasets.items():
+        way, shots = configurations[dataset_name]
+        model = models[way]
+        for shot in sorted(set(shots)):
+            # Keep training the same model across stages, starting from the previous
+            # stage's best weights; reset optimizer history for each new stage.
+            optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+            stage_datasets = {dataset_name: splits}
+            stage_configurations = {dataset_name: (way, (shot,))}
+            checkpoint = args.output_dir / dataset_name / f"{shot}-shot-best.pt"
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            best = -1.0
+            print(f"Training {dataset_name}, {shot}-shot ({args.epochs} epochs)", flush=True)
+            for epoch in range(1, args.epochs + 1):
+                model.train()
+                total_loss = correct = 0
+                for _ in range(args.episodes_per_epoch):
+                    images, labels, target = make_episode(splits["train"], way, shot, rng, transform)
+                    optimizer.zero_grad(set_to_none=True)
+                    logits = model(images.to(device), labels.to(device))
+                    loss = F.cross_entropy(logits.unsqueeze(0), torch.tensor([target], device=device))
+                    loss.backward()
+                    optimizer.step()
+                    total_loss += loss.item()
+                    correct += logits.argmax().item() == target
+                val = evaluate(models, stage_datasets, stage_configurations, args.eval_episodes,
+                               args.seed, transform, device, "val")
+                accuracy = val[(dataset_name, shot)]
+                print(f"Epoch {epoch}/{args.epochs} | {dataset_name}, {shot}-shot "
+                      f"| train loss {total_loss / args.episodes_per_epoch:.4f} "
+                      f"| train acc {correct / args.episodes_per_epoch:.1%} "
+                      f"| val acc {accuracy:.1%}", flush=True)
+                show_results("val", val)
+                if accuracy > best:
+                    best = accuracy
+                    torch.save({"model_state_dicts": {way: model.state_dict()},
+                                "configurations": stage_configurations, "neighbors": args.neighbors,
+                                "epoch": epoch, "dataset_names": [dataset_name],
+                                "pretrained": not args.no_pretrained}, checkpoint)
+            # Load only tensors/primitive metadata from our own checkpoint, never from untrusted sources.
+            state = torch.load(checkpoint, map_location=device, weights_only=True)["model_state_dicts"][way]
+            model.load_state_dict(state)
+            test = evaluate(models, stage_datasets, stage_configurations, args.eval_episodes,
+                            args.seed, transform, device, "test")
+            print(f"Best checkpoint: {checkpoint} (val acc {best:.1%})")
+            show_results("test", test)
 
 
 if __name__ == "__main__":
