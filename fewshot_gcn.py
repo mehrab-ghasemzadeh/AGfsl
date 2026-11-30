@@ -1,0 +1,301 @@
+"""Episodic 5-way 1/5-shot classification using rn.py's attention features and a 2-layer GCN.
+
+Each episode contains K * N labeled support images and ONE unlabeled query image.
+The query is added to the support graph; only its prediction contributes to loss.
+Labels are local to the episode, so no global classifier over datasets is needed.
+
+Example:
+    python fewshot_gcn.py --dataset all --shots 1 5 --epochs 10
+    python fewshot_gcn.py --dataset cub2002011 --shots 5 --no-pretrained
+
+Splits are image-disjoint, not class-disjoint: this measures few-shot adaptation
+within each dataset, NOT generalization to unseen classes. The two-class malaria
+set cannot support 5-way episodes and is skipped for --dataset all.
+"""
+
+import argparse
+import math
+import random
+from pathlib import Path
+
+import torch
+from PIL import Image
+from torch import nn
+from torch.nn import functional as F
+from torchvision.datasets import ImageFolder
+from torchvision.models import ResNet18_Weights, resnet18
+from torchvision.models.feature_extraction import create_feature_extractor
+
+
+DATASETS = (
+    "cell-images-for-detecting-malaria",
+    "crop-disease-detection-dataset",
+    "cub2002011",
+    "eurosat-dataset",
+    "skin-cancer9-classesisic",
+)
+DEFAULT_ROOT = Path(__file__).resolve().parent / "../../datasets/org"
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data-root", type=Path, default=DEFAULT_ROOT)
+    p.add_argument("--dataset", choices=("all", *DATASETS), default="all")
+    p.add_argument("--way", type=int, default=5)
+    p.add_argument("--shots", type=int, nargs="+", default=[1, 5], help="Train and evaluate each shot count")
+    p.add_argument("--epochs", type=int, default=10)
+    p.add_argument("--episodes-per-epoch", type=int, default=100)
+    p.add_argument("--eval-episodes", type=int, default=30, help="Episodes per dataset and shot count")
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--neighbors", type=int, default=10, help="Top-k other nodes, before symmetrization")
+    p.add_argument("--output-dir", type=Path, default=Path("fewshot_gcn_runs"))
+    p.add_argument("--no-pretrained", action="store_true", help="Avoid downloading ImageNet weights")
+    p.add_argument("--train-backbone", action="store_true", help="Fine-tune ResNet18 (uses more memory)")
+    p.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    return p.parse_args()
+
+
+def split_images(root, way, max_shot, seed):
+    """Make per-class 60/20/20 image-disjoint train/val/test splits."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"Dataset not found: {root}")
+    folder = ImageFolder(root)
+    groups = {i: [] for i in range(len(folder.classes))}
+    for path, label in folder.samples:
+        groups[label].append(path)
+    rng = random.Random(seed)
+    splits = {name: {} for name in ("train", "val", "test")}
+    for label, paths in groups.items():
+        paths = sorted(paths)
+        rng.shuffle(paths)
+        n_train = int(0.6 * len(paths))
+        n_val = int(0.2 * len(paths))
+        chunks = (paths[:n_train], paths[n_train:n_train + n_val], paths[n_train + n_val:])
+        # All requested shot sizes must be viable in all three splits.
+        if min(map(len, chunks)) < max_shot + 1:
+            continue
+        for name, chunk in zip(splits, chunks):
+            splits[name][label] = chunk
+    if len(splits["train"]) < way:
+        raise ValueError(
+            f"{root.name}: only {len(splits['train'])} eligible classes; "
+            f"need {way} classes with at least {max_shot + 1} images in each split"
+        )
+    print(f"{root.name}: {len(folder.classes)} classes, {len(splits['train'])} eligible for {way}-way {max_shot}-shot")
+    return splits
+
+
+def make_episode(split, way, shot, rng, transform):
+    """Return support/query images, support's local labels, and query's local label."""
+    chosen = rng.sample(sorted(split), way)
+    query_label = rng.randrange(way)
+    support = []
+    query_path = None
+    for local_label, dataset_label in enumerate(chosen):
+        paths = rng.sample(split[dataset_label], shot + (local_label == query_label))
+        support.extend((path, local_label) for path in paths[:shot])
+        if local_label == query_label:
+            query_path = paths[-1]
+    rng.shuffle(support)
+    paths = [path for path, _ in support] + [query_path]
+    images = []
+    for path in paths:
+        with Image.open(path) as image:
+            images.append(transform(image.convert("RGB")))
+    return torch.stack(images), torch.tensor([label for _, label in support]), query_label
+
+
+def sinusoidal_2d(channels, height, width, device, dtype):
+    """Fixed encoding matching rn.py: (1, C, H, W)."""
+    if channels % 4:
+        raise ValueError("Positional encoding requires a multiple of four channels")
+    ys = torch.arange(height, device=device, dtype=dtype)[:, None].expand(height, width)
+    xs = torch.arange(width, device=device, dtype=dtype)[None, :].expand(height, width)
+    quarter = channels // 4
+    scale = torch.exp(torch.arange(quarter, device=device, dtype=dtype) * (-math.log(10000) / quarter))
+    encoding = torch.cat([
+        torch.sin(ys[..., None] * scale), torch.cos(ys[..., None] * scale),
+        torch.sin(xs[..., None] * scale), torch.cos(xs[..., None] * scale),
+    ], dim=-1)
+    return encoding.permute(2, 0, 1).unsqueeze(0)
+
+
+class AttentionFeatures(nn.Module):
+    """ResNet18 layer2/3/4 -> 7x7 PE -> 512-d tokens -> self-attention -> GAP."""
+
+    def __init__(self, pretrained=True, train_backbone=False):
+        super().__init__()
+        weights = ResNet18_Weights.DEFAULT if pretrained else None
+        self.backbone = create_feature_extractor(
+            resnet18(weights=weights), return_nodes={"layer2": "R1", "layer3": "R2", "layer4": "R3"}
+        )
+        self.train_backbone = train_backbone
+        if not train_backbone:
+            self.backbone.requires_grad_(False)
+        self.pool = nn.AdaptiveAvgPool2d((7, 7))
+        self.projections = nn.ModuleList([nn.Linear(c, 512) for c in (128, 256, 512)])
+        self.fusion = nn.Linear(512, 512, bias=False)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if not self.train_backbone:
+            self.backbone.eval()  # Keep frozen batch-normalization statistics fixed.
+        return self
+
+    def forward(self, images):
+        if self.train_backbone:
+            maps = self.backbone(images)
+        else:
+            with torch.no_grad():
+                maps = self.backbone(images)
+        tokens = []
+        for feature, projection in zip(maps.values(), self.projections):
+            feature = self.pool(feature)
+            feature = feature + sinusoidal_2d(feature.shape[1], 7, 7, feature.device, feature.dtype)
+            tokens.append(projection(feature.permute(0, 2, 3, 1).reshape(images.size(0), 49, -1)))
+        x = self.fusion(torch.cat(tokens, dim=1))  # (images, 147, 512)
+        # Identical unparameterized scaled dot-product self-attention to rn.py.
+        weights = torch.softmax(x @ x.transpose(-2, -1) / math.sqrt(512), dim=-1)
+        attended = weights @ x + x
+        return attended.mean(dim=1)  # one 512-d node per image
+
+
+def knn_adjacency(embeddings, k=10):
+    """Cosine-weighted, symmetric union of top-k edges, plus unit self-loops."""
+    n = embeddings.size(0)
+    if n < 2:
+        raise ValueError("At least two image nodes are required")
+    cosine = F.normalize(embeddings, dim=1) @ F.normalize(embeddings, dim=1).T
+    scores = cosine.detach().clone()
+    scores.fill_diagonal_(-float("inf"))
+    indices = scores.topk(min(k, n - 1), dim=1).indices
+    selected = torch.zeros_like(cosine, dtype=torch.bool)
+    selected.scatter_(1, indices, True)
+    selected = selected | selected.T  # union: a node can gain >k incoming edges
+    selected.fill_diagonal_(False)
+    # Negative cosine values are not useful as nonnegative GCN edge weights.
+    adjacency = cosine.clamp(min=0) * selected.to(cosine.dtype)
+    return adjacency + torch.eye(n, device=cosine.device, dtype=cosine.dtype)
+
+
+def normalize_adjacency(adjacency):
+    """Symmetric degree normalization for GCN message passing (D^-1/2 A D^-1/2)."""
+    inverse_sqrt = adjacency.sum(dim=1).clamp_min(1e-12).rsqrt()
+    return inverse_sqrt[:, None] * adjacency * inverse_sqrt[None, :]
+
+
+class FewShotGCN(nn.Module):
+    def __init__(self, way=5, neighbors=10, pretrained=True, train_backbone=False):
+        super().__init__()
+        self.way = way
+        self.neighbors = neighbors
+        self.encoder = AttentionFeatures(pretrained, train_backbone)
+        # Support labels are supplied as features; the query label is NEVER supplied.
+        self.gcn1 = nn.Linear(512 + way, 256, bias=False)
+        self.gcn2 = nn.Linear(256, way)
+
+    def forward(self, images, support_labels):
+        if images.size(0) != support_labels.numel() + 1:
+            raise ValueError("Expected one query after all support images")
+        embeddings = self.encoder(images)
+        adjacency = normalize_adjacency(knn_adjacency(embeddings, self.neighbors))
+        one_hot = F.one_hot(support_labels, num_classes=self.way).to(embeddings.dtype)
+        label_features = torch.cat([one_hot, one_hot.new_zeros(1, self.way)], dim=0)
+        nodes = torch.cat([embeddings, label_features], dim=1)
+        hidden = F.relu(self.gcn1(adjacency @ nodes))
+        logits = self.gcn2(adjacency @ hidden)
+        return logits[-1]  # (way,) for this episode's single query
+
+
+def evaluate(model, datasets, shots, way, episodes, seed, transform, device, split_name):
+    model.eval()
+    results = {}
+    with torch.no_grad():
+        for dataset_name, splits in datasets.items():
+            for shot in shots:
+                rng = random.Random((seed + (0 if split_name == "val" else 100000)) * 1009 +
+                                    DATASETS.index(dataset_name) * 101 + shot)
+                correct = 0
+                for _ in range(episodes):
+                    images, labels, target = make_episode(splits[split_name], way, shot, rng, transform)
+                    prediction = model(images.to(device), labels.to(device)).argmax().item()
+                    correct += prediction == target
+                results[(dataset_name, shot)] = correct / episodes
+    return results
+
+
+def show_results(name, results):
+    for (dataset_name, shot), accuracy in results.items():
+        print(f"  {name}: {dataset_name}, {shot}-shot: {accuracy:.1%}", flush=True)
+
+
+def main():
+    args = arguments()
+    if args.way < 2 or not args.shots or min(args.shots) < 1 or args.neighbors < 1:
+        raise ValueError("--way must be >=2, --shots positive, and --neighbors >=1")
+    if min(args.epochs, args.episodes_per_epoch, args.eval_episodes) < 1 or args.lr <= 0:
+        raise ValueError("Epoch/episode counts and learning rate must be positive")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        raise ValueError("CUDA requested but unavailable")
+    device = torch.device("cuda" if args.device == "cuda" or (args.device == "auto" and torch.cuda.is_available()) else "cpu")
+    torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
+    rng = random.Random(args.seed)
+    names = DATASETS if args.dataset == "all" else (args.dataset,)
+    datasets = {}
+    for name in names:
+        root = args.data_root / name
+        if name == DATASETS[0] and args.way > 2:
+            if args.dataset != "all":
+                raise ValueError("The malaria dataset has only two classes; 5-way requires five or more")
+            print(f"Skipping {name}: only 2 classes, cannot create {args.way}-way episodes")
+            continue
+        datasets[name] = split_images(root, args.way, max(args.shots), args.seed)
+    if not datasets:
+        raise ValueError("No eligible datasets")
+
+    # Same ImageNet preprocessing used by rn.py; valid also for --no-pretrained.
+    transform = ResNet18_Weights.DEFAULT.transforms()
+    model = FewShotGCN(args.way, args.neighbors, not args.no_pretrained, args.train_backbone).to(device)
+    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    best, checkpoint = -1.0, args.output_dir / "best.pt"
+    names = list(datasets)
+    print(f"Device: {device} | dataset root: {args.data_root.resolve()}", flush=True)
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        total_loss = correct = 0
+        for _ in range(args.episodes_per_epoch):
+            dataset_name = rng.choice(names)
+            shot = rng.choice(args.shots)
+            images, labels, target = make_episode(datasets[dataset_name]["train"], args.way, shot, rng, transform)
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(images.to(device), labels.to(device))
+            loss = F.cross_entropy(logits.unsqueeze(0), torch.tensor([target], device=device))
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+            correct += logits.argmax().item() == target
+        val = evaluate(model, datasets, args.shots, args.way, args.eval_episodes,
+                       args.seed, transform, device, "val")
+        mean_val = sum(val.values()) / len(val)
+        print(f"Epoch {epoch}/{args.epochs} | train loss {total_loss / args.episodes_per_epoch:.4f} "
+              f"| train acc {correct / args.episodes_per_epoch:.1%} | mean val acc {mean_val:.1%}", flush=True)
+        show_results("val", val)
+        if mean_val > best:
+            best = mean_val
+            torch.save({"model_state_dict": model.state_dict(), "way": args.way,
+                        "shots": args.shots, "neighbors": args.neighbors, "epoch": epoch,
+                        "dataset_names": names, "pretrained": not args.no_pretrained}, checkpoint)
+    # Load only tensors/primitive metadata from our own checkpoint, never from untrusted sources.
+    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True)["model_state_dict"])
+    test = evaluate(model, datasets, args.shots, args.way, args.eval_episodes,
+                    args.seed, transform, device, "test")
+    print(f"Best checkpoint: {checkpoint} (mean val acc {best:.1%})")
+    show_results("test", test)
+
+
+if __name__ == "__main__":
+    main()
