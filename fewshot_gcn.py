@@ -36,7 +36,7 @@ DATASETS = (
     "eurosat-dataset",
     "skin-cancer9-classesisic",
 )
-DEFAULT_ROOT = Path(__file__).resolve().parent / "../../datasets/org"
+DEFAULT_ROOT = "/home/mehrab/work/thesis/datasets/org"
 
 
 def arguments():
