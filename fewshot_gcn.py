@@ -1,4 +1,4 @@
-"""Episodic 5-way 1/5-shot classification using rn.py's attention features and a 2-layer GCN.
+"""Episodic few-shot classification using rn.py's attention features and a 2-layer GCN.
 
 Each episode contains K * N labeled support images and ONE unlabeled query image.
 The query is added to the support graph; only its prediction contributes to loss.
@@ -10,7 +10,8 @@ Example:
 
 Splits are image-disjoint, not class-disjoint: this measures few-shot adaptation
 within each dataset, NOT generalization to unseen classes. The two-class malaria
-set cannot support 5-way episodes and is skipped for --dataset all.
+set uses 2-way 1-shot and 2-way 5-shot episodes, even with --dataset all; other
+sets use --way and --shots.
 """
 
 import argparse
@@ -41,8 +42,9 @@ def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-root", type=Path, default=DEFAULT_ROOT)
     p.add_argument("--dataset", choices=("all", *DATASETS), default="all")
-    p.add_argument("--way", type=int, default=5)
-    p.add_argument("--shots", type=int, nargs="+", default=[1, 5], help="Train and evaluate each shot count")
+    p.add_argument("--way", type=int, default=5, help="Classes per episode for non-malaria datasets")
+    p.add_argument("--shots", type=int, nargs="+", default=[1, 5],
+                   help="Shot counts for non-malaria datasets (malaria always uses 1 and 5)")
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--episodes-per-epoch", type=int, default=100)
     p.add_argument("--eval-episodes", type=int, default=30, help="Episodes per dataset and shot count")
@@ -208,18 +210,20 @@ class FewShotGCN(nn.Module):
         return logits[-1]  # (way,) for this episode's single query
 
 
-def evaluate(model, datasets, shots, way, episodes, seed, transform, device, split_name):
-    model.eval()
+def evaluate(models, datasets, configurations, episodes, seed, transform, device, split_name):
+    for model in models.values():
+        model.eval()
     results = {}
     with torch.no_grad():
         for dataset_name, splits in datasets.items():
+            way, shots = configurations[dataset_name]
             for shot in shots:
                 rng = random.Random((seed + (0 if split_name == "val" else 100000)) * 1009 +
                                     DATASETS.index(dataset_name) * 101 + shot)
                 correct = 0
                 for _ in range(episodes):
                     images, labels, target = make_episode(splits[split_name], way, shot, rng, transform)
-                    prediction = model(images.to(device), labels.to(device)).argmax().item()
+                    prediction = models[way](images.to(device), labels.to(device)).argmax().item()
                     correct += prediction == target
                 results[(dataset_name, shot)] = correct / episodes
     return results
@@ -244,33 +248,40 @@ def main():
         torch.cuda.manual_seed_all(args.seed)
     rng = random.Random(args.seed)
     names = DATASETS if args.dataset == "all" else (args.dataset,)
-    datasets = {}
-    for name in names:
-        root = args.data_root / name
-        if name == DATASETS[0] and args.way > 2:
-            if args.dataset != "all":
-                raise ValueError("The malaria dataset has only two classes; 5-way requires five or more")
-            print(f"Skipping {name}: only 2 classes, cannot create {args.way}-way episodes")
-            continue
-        datasets[name] = split_images(root, args.way, max(args.shots), args.seed)
-    if not datasets:
-        raise ValueError("No eligible datasets")
+    configurations = {
+        name: (2, (1, 5)) if name == DATASETS[0] else (args.way, tuple(args.shots))
+        for name in names
+    }
+    datasets = {
+        name: split_images(args.data_root / name, way, max(shots), args.seed)
+        for name, (way, shots) in configurations.items()
+    }
 
     # Same ImageNet preprocessing used by rn.py; valid also for --no-pretrained.
     transform = ResNet18_Weights.DEFAULT.transforms()
-    model = FewShotGCN(args.way, args.neighbors, not args.no_pretrained, args.train_backbone).to(device)
-    optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+    models = {
+        way: FewShotGCN(way, args.neighbors, not args.no_pretrained, args.train_backbone).to(device)
+        for way in {way for way, _ in configurations.values()}
+    }
+    optimizers = {
+        way: torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
+        for way, model in models.items()
+    }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     best, checkpoint = -1.0, args.output_dir / "best.pt"
     names = list(datasets)
     print(f"Device: {device} | dataset root: {args.data_root.resolve()}", flush=True)
     for epoch in range(1, args.epochs + 1):
-        model.train()
+        for model in models.values():
+            model.train()
         total_loss = correct = 0
         for _ in range(args.episodes_per_epoch):
             dataset_name = rng.choice(names)
-            shot = rng.choice(args.shots)
-            images, labels, target = make_episode(datasets[dataset_name]["train"], args.way, shot, rng, transform)
+            way, shots = configurations[dataset_name]
+            shot = rng.choice(shots)
+            images, labels, target = make_episode(datasets[dataset_name]["train"], way, shot, rng, transform)
+            model = models[way]
+            optimizer = optimizers[way]
             optimizer.zero_grad(set_to_none=True)
             logits = model(images.to(device), labels.to(device))
             loss = F.cross_entropy(logits.unsqueeze(0), torch.tensor([target], device=device))
@@ -278,7 +289,7 @@ def main():
             optimizer.step()
             total_loss += loss.item()
             correct += logits.argmax().item() == target
-        val = evaluate(model, datasets, args.shots, args.way, args.eval_episodes,
+        val = evaluate(models, datasets, configurations, args.eval_episodes,
                        args.seed, transform, device, "val")
         mean_val = sum(val.values()) / len(val)
         print(f"Epoch {epoch}/{args.epochs} | train loss {total_loss / args.episodes_per_epoch:.4f} "
@@ -286,12 +297,14 @@ def main():
         show_results("val", val)
         if mean_val > best:
             best = mean_val
-            torch.save({"model_state_dict": model.state_dict(), "way": args.way,
-                        "shots": args.shots, "neighbors": args.neighbors, "epoch": epoch,
+            torch.save({"model_state_dicts": {way: model.state_dict() for way, model in models.items()},
+                        "configurations": configurations, "neighbors": args.neighbors, "epoch": epoch,
                         "dataset_names": names, "pretrained": not args.no_pretrained}, checkpoint)
     # Load only tensors/primitive metadata from our own checkpoint, never from untrusted sources.
-    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True)["model_state_dict"])
-    test = evaluate(model, datasets, args.shots, args.way, args.eval_episodes,
+    states = torch.load(checkpoint, map_location=device, weights_only=True)["model_state_dicts"]
+    for way, model in models.items():
+        model.load_state_dict(states[way])
+    test = evaluate(models, datasets, configurations, args.eval_episodes,
                     args.seed, transform, device, "test")
     print(f"Best checkpoint: {checkpoint} (mean val acc {best:.1%})")
     show_results("test", test)
