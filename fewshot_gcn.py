@@ -19,6 +19,7 @@ import math
 import random
 from pathlib import Path
 
+import numpy as np
 import torch
 from PIL import Image
 from torch import nn
@@ -88,6 +89,39 @@ def split_images(root, way, max_shot, seed):
     return splits
 
 
+def load_rgb_image(path):
+    """Load ordinary images or render Sentinel-2 multispectral TIFFs as RGB."""
+    if Path(path).suffix.lower() not in (".tif", ".tiff"):
+        with Image.open(path) as image:
+            return image.convert("RGB")
+
+    try:
+        import tifffile
+    except ImportError as exc:
+        raise ImportError("TIFF images require tifffile; install it with `pip install tifffile`") from exc
+
+    bands = tifffile.imread(path)
+    if bands.ndim != 3:
+        raise ValueError(f"Expected a 3D RGB or multispectral TIFF, got {bands.shape}: {path}")
+    if bands.shape[-1] == 13:
+        # Sentinel-2 band order: B01, B02 (blue), B03 (green), B04 (red), ...
+        rgb = bands[..., [3, 2, 1]]
+    elif bands.shape[0] == 13:
+        rgb = bands[[3, 2, 1], ...].transpose(1, 2, 0)
+    elif bands.shape[-1] == 3:
+        rgb = bands
+    elif bands.shape[0] == 3:
+        rgb = bands.transpose(1, 2, 0)
+    else:
+        raise ValueError(f"Expected 3 or 13 bands in TIFF, got {bands.shape}: {path}")
+
+    if rgb.dtype != np.uint8:
+        # Reflectance TIFFs are usually 16-bit; scale each visible band for ImageNet preprocessing.
+        low, high = np.percentile(rgb, (2, 98), axis=(0, 1), keepdims=True)
+        rgb = (np.clip((rgb.astype(np.float32) - low) / np.maximum(high - low, 1e-6), 0, 1) * 255).astype(np.uint8)
+    return Image.fromarray(np.ascontiguousarray(rgb))
+
+
 def make_episode(split, way, shot, rng, transform):
     """Return support/query images, support's local labels, and query's local label."""
     chosen = rng.sample(sorted(split), way)
@@ -103,8 +137,7 @@ def make_episode(split, way, shot, rng, transform):
     paths = [path for path, _ in support] + [query_path]
     images = []
     for path in paths:
-        with Image.open(path) as image:
-            images.append(transform(image.convert("RGB")))
+        images.append(transform(load_rgb_image(path)))
     return torch.stack(images), torch.tensor([label for _, label in support]), query_label
 
 
