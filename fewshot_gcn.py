@@ -52,7 +52,9 @@ def arguments():
     p.add_argument("--eval-episodes", type=int, default=30, help="Episodes per dataset and shot count")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--neighbors", type=int, default=10, help="Top-k other nodes, before symmetrization")
+    p.add_argument("--neighbors", type=int, default=None,
+                   help="Top-k other nodes before symmetrization (default: 1 for 1-shot, 2 otherwise)")
+    p.add_argument("--diagnostics", action="store_true", help="Report graph and prediction diagnostics on validation")
     p.add_argument("--output-dir", type=Path, default=Path("fewshot_gcn_runs"))
     p.add_argument("--no-pretrained", action="store_true", help="Avoid downloading ImageNet weights")
     p.add_argument("--train-backbone", action="store_true", help="Fine-tune ResNet18 (uses more memory)")
@@ -179,12 +181,14 @@ class AttentionFeatures(nn.Module):
             self.backbone.eval()  # Keep frozen batch-normalization statistics fixed.
         return self
 
-    def forward(self, images):
+    def forward(self, images, return_backbone=False):
         if self.train_backbone:
             maps = self.backbone(images)
         else:
             with torch.no_grad():
                 maps = self.backbone(images)
+        # Use the untouched pretrained layer4 representation for the diagnostic baseline.
+        backbone_embeddings = self.pool(maps["R3"]).mean(dim=(2, 3)) if return_backbone else None
         tokens = []
         for feature, projection in zip(maps.values(), self.projections):
             feature = self.pool(feature)
@@ -194,7 +198,8 @@ class AttentionFeatures(nn.Module):
         # Identical unparameterized scaled dot-product self-attention to rn.py.
         weights = torch.softmax(x @ x.transpose(-2, -1) / math.sqrt(512), dim=-1)
         attended = weights @ x + x
-        return attended.mean(dim=1)  # one 512-d node per image
+        embeddings = attended.mean(dim=1)  # one 512-d node per image
+        return (embeddings, backbone_embeddings) if return_backbone else embeddings
 
 
 def knn_adjacency(embeddings, k=10):
@@ -231,46 +236,96 @@ class FewShotGCN(nn.Module):
         self.gcn1 = nn.Linear(512 + way, 256, bias=False)
         self.gcn2 = nn.Linear(256, way)
 
-    def forward(self, images, support_labels):
+    def forward(self, images, support_labels, diagnostics=False):
         if images.size(0) != support_labels.numel() + 1:
             raise ValueError("Expected one query after all support images")
-        embeddings = self.encoder(images)
-        adjacency = normalize_adjacency(knn_adjacency(embeddings, self.neighbors))
+        encoded = self.encoder(images, return_backbone=diagnostics)
+        embeddings, backbone_embeddings = encoded if diagnostics else (encoded, None)
+        edges = knn_adjacency(embeddings, self.neighbors)
+        adjacency = normalize_adjacency(edges)
         one_hot = F.one_hot(support_labels, num_classes=self.way).to(embeddings.dtype)
         label_features = torch.cat([one_hot, one_hot.new_zeros(1, self.way)], dim=0)
         nodes = torch.cat([embeddings, label_features], dim=1)
         hidden = F.relu(self.gcn1(adjacency @ nodes))
-        logits = self.gcn2(adjacency @ hidden)
-        return logits[-1]  # (way,) for this episode's single query
+        logits = self.gcn2(adjacency @ hidden)[-1]  # (way,) for this episode's single query
+        if not diagnostics:
+            return logits
+
+        normalized = F.normalize(embeddings, dim=1)
+        cosine = normalized @ normalized.T
+        off_diagonal = cosine[~torch.eye(cosine.size(0), dtype=torch.bool, device=cosine.device)]
+        # The query has no supplied label; measure the class evidence its support edges carry.
+        mass = edges[-1, :-1] @ one_hot
+        mass = mass / mass.sum().clamp_min(1e-12)
+        baseline_features = F.normalize(backbone_embeddings, dim=1)
+        baseline_scores = (baseline_features[:-1] @ baseline_features[-1]) @ one_hot
+        baseline_scores = baseline_scores / one_hot.sum(dim=0).clamp_min(1)
+        return logits, {
+            "degree": (edges[-1, :-1] > 0).sum().item(),
+            "cosine_std": off_diagonal.std(unbiased=False).item(),
+            "cosine_range": (off_diagonal.max() - off_diagonal.min()).item(),
+            "label_mass_range": (mass.max() - mass.min()).item(),
+            "baseline_prediction": baseline_scores.argmax().item(),
+        }
 
 
-def evaluate(models, datasets, configurations, episodes, seed, transform, device, split_name):
+def evaluate(models, datasets, configurations, episodes, seed, transform, device, split_name,
+             diagnostics=False):
     for model in models.values():
         model.eval()
-    results = {}
+    results, details = {}, {}
     with torch.no_grad():
         for dataset_name, splits in datasets.items():
             way, shots = configurations[dataset_name]
             for shot in shots:
                 rng = random.Random((seed + (0 if split_name == "val" else 100000)) * 1009 +
                                     DATASETS.index(dataset_name) * 101 + shot)
-                correct = 0
+                correct = baseline_correct = 0
+                counts = [0] * way
+                totals = dict(loss=0.0, margin=0.0, degree=0.0, cosine_std=0.0,
+                              cosine_range=0.0, label_mass_range=0.0)
                 for _ in range(episodes):
                     images, labels, target = make_episode(splits[split_name], way, shot, rng, transform)
-                    prediction = models[way](images.to(device), labels.to(device)).argmax().item()
+                    output = models[way](images.to(device), labels.to(device), diagnostics=diagnostics)
+                    logits, info = output if diagnostics else (output, None)
+                    prediction = logits.argmax().item()
                     correct += prediction == target
+                    if diagnostics:
+                        counts[prediction] += 1
+                        baseline_correct += info["baseline_prediction"] == target
+                        totals["loss"] += F.cross_entropy(logits[None],
+                                                           torch.tensor([target], device=device)).item()
+                        top_two = logits.topk(2).values
+                        totals["margin"] += (top_two[0] - top_two[1]).item()
+                        for key in ("degree", "cosine_std", "cosine_range", "label_mass_range"):
+                            totals[key] += info[key]
                 results[(dataset_name, shot)] = correct / episodes
-    return results
+                if diagnostics:
+                    details[(dataset_name, shot)] = {
+                        "predictions": counts, "baseline": baseline_correct / episodes,
+                        **{key: value / episodes for key, value in totals.items()},
+                    }
+    return (results, details) if diagnostics else results
 
 
-def show_results(name, results):
+def show_results(name, results, episodes):
     for (dataset_name, shot), accuracy in results.items():
-        print(f"  {name}: {dataset_name}, {shot}-shot: {accuracy:.1%}", flush=True)
+        print(f"  {name}: {dataset_name}, {shot}-shot: {accuracy:.1%} "
+              f"({round(accuracy * episodes)}/{episodes})", flush=True)
+
+
+def show_diagnostics(details):
+    for (dataset_name, shot), values in details.items():
+        print(f"  diagnostics: {dataset_name}, {shot}-shot | predictions {values['predictions']} "
+              f"| pretrained-backbone cosine baseline {values['baseline']:.1%} | loss {values['loss']:.3f} "
+              f"| logit margin {values['margin']:.3f} | query degree {values['degree']:.1f} "
+              f"| cosine std/range {values['cosine_std']:.3f}/{values['cosine_range']:.3f} "
+              f"| query label-mass range {values['label_mass_range']:.3f}", flush=True)
 
 
 def main():
     args = arguments()
-    if args.way < 2 or not args.shots or min(args.shots) < 1 or args.neighbors < 1:
+    if args.way < 2 or not args.shots or min(args.shots) < 1 or (args.neighbors is not None and args.neighbors < 1):
         raise ValueError("--way must be >=2, --shots positive, and --neighbors >=1")
     if min(args.epochs, args.episodes_per_epoch, args.eval_episodes) < 1 or args.lr <= 0:
         raise ValueError("Epoch/episode counts and learning rate must be positive")
@@ -294,7 +349,7 @@ def main():
     # Same ImageNet preprocessing used by rn.py; valid also for --no-pretrained.
     transform = ResNet18_Weights.DEFAULT.transforms()
     models = {
-        way: FewShotGCN(way, args.neighbors, not args.no_pretrained, args.train_backbone).to(device)
+        way: FewShotGCN(way, args.neighbors or 1, not args.no_pretrained, args.train_backbone).to(device)
         for way in {way for way, _ in configurations.values()}
     }
     print(f"Device: {device} | dataset root: {args.data_root.resolve()}", flush=True)
@@ -302,6 +357,9 @@ def main():
         way, shots = configurations[dataset_name]
         model = models[way]
         for shot in sorted(set(shots)):
+            # Keep each small episode sparse unless an explicit k was requested.
+            # Symmetrization can add incoming edges beyond this outgoing count.
+            model.neighbors = args.neighbors if args.neighbors is not None else min(shot, 2)
             # Keep training the same model across stages, starting from the previous
             # stage's best weights; reset optimizer history for each new stage.
             optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
@@ -310,7 +368,7 @@ def main():
             checkpoint = args.output_dir / dataset_name / f"{shot}-shot-best.pt"
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             best = -1.0
-            print(f"Training {dataset_name}, {shot}-shot ({args.epochs} epochs)", flush=True)
+            print(f"Training {dataset_name}, {shot}-shot ({args.epochs} epochs, k={model.neighbors})", flush=True)
             for epoch in range(1, args.epochs + 1):
                 model.train()
                 total_loss = correct = 0
@@ -323,18 +381,21 @@ def main():
                     optimizer.step()
                     total_loss += loss.item()
                     correct += logits.argmax().item() == target
-                val = evaluate(models, stage_datasets, stage_configurations, args.eval_episodes,
-                               args.seed, transform, device, "val")
+                evaluation = evaluate(models, stage_datasets, stage_configurations, args.eval_episodes,
+                                      args.seed, transform, device, "val", diagnostics=args.diagnostics)
+                val, details = evaluation if args.diagnostics else (evaluation, None)
                 accuracy = val[(dataset_name, shot)]
                 print(f"Epoch {epoch}/{args.epochs} | {dataset_name}, {shot}-shot "
                       f"| train loss {total_loss / args.episodes_per_epoch:.4f} "
                       f"| train acc {correct / args.episodes_per_epoch:.1%} "
                       f"| val acc {accuracy:.1%}", flush=True)
-                show_results("val", val)
+                show_results("val", val, args.eval_episodes)
+                if details is not None:
+                    show_diagnostics(details)
                 if accuracy > best:
                     best = accuracy
                     torch.save({"model_state_dicts": {way: model.state_dict()},
-                                "configurations": stage_configurations, "neighbors": args.neighbors,
+                                "configurations": stage_configurations, "neighbors": model.neighbors,
                                 "epoch": epoch, "dataset_names": [dataset_name],
                                 "pretrained": not args.no_pretrained}, checkpoint)
             # Load only tensors/primitive metadata from our own checkpoint, never from untrusted sources.
@@ -343,7 +404,7 @@ def main():
             test = evaluate(models, stage_datasets, stage_configurations, args.eval_episodes,
                             args.seed, transform, device, "test")
             print(f"Best checkpoint: {checkpoint} (val acc {best:.1%})")
-            show_results("test", test)
+            show_results("test", test, args.eval_episodes)
 
 
 if __name__ == "__main__":
