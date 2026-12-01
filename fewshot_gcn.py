@@ -200,14 +200,17 @@ class AttentionFeatures(nn.Module):
         return (embeddings, backbone_embeddings) if return_backbone else embeddings
 
 
-def dense_adjacency(embeddings):
-    """Fully connect image nodes with positive cosine-derived edge weights."""
+def dense_adjacency(embeddings, temperature=10.0):
+    """Fully connected, cosine-weighted graph with a contrastive affinity kernel."""
     if embeddings.size(0) < 2:
         raise ValueError("At least two image nodes are required")
+    if temperature <= 0:
+        raise ValueError("Graph temperature must be positive")
     normalized = F.normalize(embeddings, dim=1)
     cosine = normalized @ normalized.T
-    # Shift [-1, 1] to [0, 1]; even antipodal nodes remain connected.
-    edges = ((cosine + 1) / 2).clamp_min(1e-6)
+    # Self-similarity is 1, so exp remains <= 1 (and numerically stable).
+    # The floor preserves a connection even between opposite embeddings.
+    edges = 0.001 + 0.999 * torch.exp(temperature * (cosine.clamp(max=1) - 1))
     edges.fill_diagonal_(1)
     return edges
 
@@ -222,46 +225,45 @@ class FewShotGCN(nn.Module):
     def __init__(self, way=5, pretrained=True, train_backbone=False):
         super().__init__()
         self.way = way
-        self.pretrained = pretrained
         self.encoder = AttentionFeatures(pretrained, train_backbone)
-        # Use the same GCN for each candidate class. Each pass gets an indicator
-        # for that class, so arbitrary permutations of episode labels also
-        # permute the output logits rather than changing the model's behavior.
-        self.gcn1 = nn.Linear(514, 256, bias=False)
-        self.gcn2 = nn.Linear(256, 512, bias=False)
-        nn.init.zeros_(self.gcn2.weight)  # Start at the unmodified image embeddings.
-        # Initially trust the pretrained representation while learning the fusion.
-        self.baseline_logit = nn.Parameter(torch.tensor(math.log(4.0)))
+        # Share GCN weights across candidate classes, preserving equivariance
+        # to permutations of the episode's arbitrary class identifiers.
+        self.gcn1 = nn.Linear(2050, 128)
+        self.gcn2 = nn.Linear(128, 128)
+        self.readout = nn.Linear(129, 1, bias=False)
+        with torch.no_grad():
+            self.readout.weight[:, :-1].normal_(std=0.01)
+            self.readout.weight[:, -1] = 10.0  # Start from graph label evidence.
 
     def forward(self, images, support_labels, diagnostics=False):
         if images.size(0) != support_labels.numel() + 1:
             raise ValueError("Expected one query after all support images")
         embeddings, backbone_embeddings = self.encoder(images, return_backbone=True)
-        edges = dense_adjacency(embeddings)
+        # The attention embeddings can have virtually identical cosines across
+        # images. Use the pretrained backbone representation to build the graph.
+        backbone_features = F.normalize(backbone_embeddings, dim=1)
+        edges = dense_adjacency(backbone_features)
         adjacency = normalize_adjacency(edges)
         one_hot = F.one_hot(support_labels, num_classes=self.way).to(embeddings.dtype)
         counts = one_hot.sum(dim=0).clamp_min(1)
-        # A class-conditioned graph per candidate class: [image embedding,
-        # belongs-to-this-class, is-labeled-support]. The query receives zeros
-        # in both label channels; its target never enters the graph.
         membership = torch.cat((one_hot.T, one_hot.new_zeros(self.way, 1)), dim=1)
         known = torch.cat((one_hot.new_ones(images.size(0) - 1), one_hot.new_zeros(1)))
-        nodes = torch.cat((embeddings.unsqueeze(0).expand(self.way, -1, -1),
-                           membership.unsqueeze(-1),
-                           known[None, :, None].expand(self.way, -1, -1)), dim=-1)
+        # Each candidate graph sees shared image features and features gated by
+        # membership. This lets class scores depend on the *content* of labeled
+        # supports even when all GCN ReLUs stay in the same activation regime.
+        # The query has neither a label nor gated support features.
+        image_features = torch.cat((backbone_features, F.normalize(embeddings, dim=1)), dim=1)
+        shared = image_features.unsqueeze(0).expand(self.way, -1, -1)
+        gated = membership.unsqueeze(-1) * shared
+        nodes = torch.cat((shared, membership.unsqueeze(-1),
+                           known[None, :, None].expand(self.way, -1, -1), gated), dim=-1)
         hidden = F.relu(self.gcn1(adjacency @ nodes))
-        refined = F.normalize(embeddings.unsqueeze(0) + self.gcn2(adjacency @ hidden), dim=-1)
-        # Each candidate's own refined graph scores its supports against its query.
-        similarities = (refined[:, :-1] * refined[:, -1:]).sum(dim=-1)
-        learned_scores = (similarities * one_hot.T).sum(dim=1) / counts
-        baseline_features = F.normalize(backbone_embeddings, dim=1)
-        baseline_scores = (baseline_features[:-1] @ baseline_features[-1]) @ one_hot / counts
-        if self.pretrained:
-            baseline_weight = torch.sigmoid(self.baseline_logit)
-            scores = baseline_weight * baseline_scores + (1 - baseline_weight) * learned_scores
-        else:
-            scores = learned_scores
-        logits = 10 * scores  # Cosine similarities need a temperature for cross-entropy.
+        hidden = F.relu(self.gcn2(adjacency @ hidden))
+        # Average support affinity per class; preserve this direct label path
+        # even if the learned embeddings temporarily collapse during training.
+        evidence = edges[-1, :-1] @ one_hot / counts
+        logits = self.readout(torch.cat((hidden[:, -1], evidence[:, None]), dim=1)).squeeze(-1)
+        baseline_scores = (backbone_features[:-1] @ backbone_features[-1]) @ one_hot / counts
         if not diagnostics:
             return logits
 
@@ -275,9 +277,11 @@ class FewShotGCN(nn.Module):
             "degree": (edges[-1, :-1] > 0).sum().item(),
             "cosine_std": off_diagonal.std(unbiased=False).item(),
             "cosine_range": (off_diagonal.max() - off_diagonal.min()).item(),
+            "affinity_std": edges[-1, :-1].std(unbiased=False).item(),
             "label_mass_range": (mass.max() - mass.min()).item(),
             "baseline_prediction": baseline_scores.argmax().item(),
-            "baseline_weight": torch.sigmoid(self.baseline_logit).item() if self.pretrained else 0.0,
+            "evidence_prediction": evidence.argmax().item(),
+            "evidence_weight": self.readout.weight[0, -1].item(),
         }
 
 
@@ -292,10 +296,11 @@ def evaluate(models, datasets, configurations, episodes, seed, transform, device
             for shot in shots:
                 rng = random.Random((seed + (0 if split_name == "val" else 100000)) * 1009 +
                                     DATASETS.index(dataset_name) * 101 + shot)
-                correct = baseline_correct = 0
+                correct = baseline_correct = evidence_correct = 0
                 counts = [0] * way
                 totals = dict(loss=0.0, margin=0.0, degree=0.0, cosine_std=0.0,
-                              cosine_range=0.0, label_mass_range=0.0, baseline_weight=0.0)
+                              cosine_range=0.0, affinity_std=0.0, label_mass_range=0.0,
+                              evidence_weight=0.0)
                 for _ in range(episodes):
                     images, labels, target = make_episode(splits[split_name], way, shot, rng, transform)
                     output = models[way](images.to(device), labels.to(device), diagnostics=diagnostics)
@@ -305,16 +310,19 @@ def evaluate(models, datasets, configurations, episodes, seed, transform, device
                     if diagnostics:
                         counts[prediction] += 1
                         baseline_correct += info["baseline_prediction"] == target
+                        evidence_correct += info["evidence_prediction"] == target
                         totals["loss"] += F.cross_entropy(logits[None],
                                                            torch.tensor([target], device=device)).item()
                         top_two = logits.topk(2).values
                         totals["margin"] += (top_two[0] - top_two[1]).item()
-                        for key in ("degree", "cosine_std", "cosine_range", "label_mass_range", "baseline_weight"):
+                        for key in ("degree", "cosine_std", "cosine_range", "affinity_std",
+                                    "label_mass_range", "evidence_weight"):
                             totals[key] += info[key]
                 results[(dataset_name, shot)] = correct / episodes
                 if diagnostics:
                     details[(dataset_name, shot)] = {
                         "predictions": counts, "baseline": baseline_correct / episodes,
+                        "evidence": evidence_correct / episodes,
                         **{key: value / episodes for key, value in totals.items()},
                     }
     return (results, details) if diagnostics else results
@@ -330,9 +338,11 @@ def show_diagnostics(details):
     for (dataset_name, shot), values in details.items():
         print(f"  diagnostics: {dataset_name}, {shot}-shot | predictions {values['predictions']} "
               f"| backbone cosine baseline {values['baseline']:.1%} "
-              f"(mix weight {values['baseline_weight']:.2f}) | loss {values['loss']:.3f} "
+              f"| raw graph evidence {values['evidence']:.1%} "
+              f"(weight {values['evidence_weight']:.2f}) | loss {values['loss']:.3f} "
               f"| logit margin {values['margin']:.3f} | query degree {values['degree']:.1f} "
-              f"| cosine std/range {values['cosine_std']:.3f}/{values['cosine_range']:.3f} "
+              f"| attention cosine std/range {values['cosine_std']:.3f}/{values['cosine_range']:.3f} "
+              f"| query affinity std {values['affinity_std']:.3f} "
               f"| query label-mass range {values['label_mass_range']:.3f}", flush=True)
 
 
