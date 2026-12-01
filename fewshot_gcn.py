@@ -52,8 +52,6 @@ def arguments():
     p.add_argument("--eval-episodes", type=int, default=30, help="Episodes per dataset and shot count")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--neighbors", type=int, default=None,
-                   help="Top-k other nodes before symmetrization (default: 1 for 1-shot, 2 otherwise)")
     p.add_argument("--diagnostics", action="store_true", help="Report graph and prediction diagnostics on validation")
     p.add_argument("--output-dir", type=Path, default=Path("fewshot_gcn_runs"))
     p.add_argument("--no-pretrained", action="store_true", help="Avoid downloading ImageNet weights")
@@ -202,22 +200,16 @@ class AttentionFeatures(nn.Module):
         return (embeddings, backbone_embeddings) if return_backbone else embeddings
 
 
-def knn_adjacency(embeddings, k=10):
-    """Cosine-weighted, symmetric union of top-k edges, plus unit self-loops."""
-    n = embeddings.size(0)
-    if n < 2:
+def dense_adjacency(embeddings):
+    """Fully connect image nodes with positive cosine-derived edge weights."""
+    if embeddings.size(0) < 2:
         raise ValueError("At least two image nodes are required")
-    cosine = F.normalize(embeddings, dim=1) @ F.normalize(embeddings, dim=1).T
-    scores = cosine.detach().clone()
-    scores.fill_diagonal_(-float("inf"))
-    indices = scores.topk(min(k, n - 1), dim=1).indices
-    selected = torch.zeros_like(cosine, dtype=torch.bool)
-    selected.scatter_(1, indices, True)
-    selected = selected | selected.T  # union: a node can gain >k incoming edges
-    selected.fill_diagonal_(False)
-    # Negative cosine values are not useful as nonnegative GCN edge weights.
-    adjacency = cosine.clamp(min=0) * selected.to(cosine.dtype)
-    return adjacency + torch.eye(n, device=cosine.device, dtype=cosine.dtype)
+    normalized = F.normalize(embeddings, dim=1)
+    cosine = normalized @ normalized.T
+    # Shift [-1, 1] to [0, 1]; even antipodal nodes remain connected.
+    edges = ((cosine + 1) / 2).clamp_min(1e-6)
+    edges.fill_diagonal_(1)
+    return edges
 
 
 def normalize_adjacency(adjacency):
@@ -227,16 +219,15 @@ def normalize_adjacency(adjacency):
 
 
 class FewShotGCN(nn.Module):
-    def __init__(self, way=5, neighbors=10, pretrained=True, train_backbone=False):
+    def __init__(self, way=5, pretrained=True, train_backbone=False):
         super().__init__()
         self.way = way
-        self.neighbors = neighbors
         self.pretrained = pretrained
         self.encoder = AttentionFeatures(pretrained, train_backbone)
-        # Refine image features on the graph, then compare the query with each
-        # support. A fixed class-output GCN can collapse to predicting one class
-        # despite the episode's randomly permuted class labels.
-        self.gcn1 = nn.Linear(512, 256, bias=False)
+        # Use the same GCN for each candidate class. Each pass gets an indicator
+        # for that class, so arbitrary permutations of episode labels also
+        # permute the output logits rather than changing the model's behavior.
+        self.gcn1 = nn.Linear(514, 256, bias=False)
         self.gcn2 = nn.Linear(256, 512, bias=False)
         nn.init.zeros_(self.gcn2.weight)  # Start at the unmodified image embeddings.
         # Initially trust the pretrained representation while learning the fusion.
@@ -246,15 +237,23 @@ class FewShotGCN(nn.Module):
         if images.size(0) != support_labels.numel() + 1:
             raise ValueError("Expected one query after all support images")
         embeddings, backbone_embeddings = self.encoder(images, return_backbone=True)
-        edges = knn_adjacency(embeddings, self.neighbors)
+        edges = dense_adjacency(embeddings)
         adjacency = normalize_adjacency(edges)
-        hidden = F.relu(self.gcn1(adjacency @ embeddings))
-        refined = F.normalize(embeddings + self.gcn2(adjacency @ hidden), dim=1)
         one_hot = F.one_hot(support_labels, num_classes=self.way).to(embeddings.dtype)
         counts = one_hot.sum(dim=0).clamp_min(1)
-        # Average over supports, not sum: shots and support order cannot change
-        # the relative weighting of episode classes.
-        learned_scores = (refined[:-1] @ refined[-1]) @ one_hot / counts
+        # A class-conditioned graph per candidate class: [image embedding,
+        # belongs-to-this-class, is-labeled-support]. The query receives zeros
+        # in both label channels; its target never enters the graph.
+        membership = torch.cat((one_hot.T, one_hot.new_zeros(self.way, 1)), dim=1)
+        known = torch.cat((one_hot.new_ones(images.size(0) - 1), one_hot.new_zeros(1)))
+        nodes = torch.cat((embeddings.unsqueeze(0).expand(self.way, -1, -1),
+                           membership.unsqueeze(-1),
+                           known[None, :, None].expand(self.way, -1, -1)), dim=-1)
+        hidden = F.relu(self.gcn1(adjacency @ nodes))
+        refined = F.normalize(embeddings.unsqueeze(0) + self.gcn2(adjacency @ hidden), dim=-1)
+        # Each candidate's own refined graph scores its supports against its query.
+        similarities = (refined[:, :-1] * refined[:, -1:]).sum(dim=-1)
+        learned_scores = (similarities * one_hot.T).sum(dim=1) / counts
         baseline_features = F.normalize(backbone_embeddings, dim=1)
         baseline_scores = (baseline_features[:-1] @ baseline_features[-1]) @ one_hot / counts
         if self.pretrained:
@@ -339,8 +338,8 @@ def show_diagnostics(details):
 
 def main():
     args = arguments()
-    if args.way < 2 or not args.shots or min(args.shots) < 1 or (args.neighbors is not None and args.neighbors < 1):
-        raise ValueError("--way must be >=2, --shots positive, and --neighbors >=1")
+    if args.way < 2 or not args.shots or min(args.shots) < 1:
+        raise ValueError("--way must be >=2 and --shots must be positive")
     if min(args.epochs, args.episodes_per_epoch, args.eval_episodes) < 1 or args.lr <= 0:
         raise ValueError("Epoch/episode counts and learning rate must be positive")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -363,7 +362,7 @@ def main():
     # Same ImageNet preprocessing used by rn.py; valid also for --no-pretrained.
     transform = ResNet18_Weights.DEFAULT.transforms()
     models = {
-        way: FewShotGCN(way, args.neighbors or 1, not args.no_pretrained, args.train_backbone).to(device)
+        way: FewShotGCN(way, not args.no_pretrained, args.train_backbone).to(device)
         for way in {way for way, _ in configurations.values()}
     }
     print(f"Device: {device} | dataset root: {args.data_root.resolve()}", flush=True)
@@ -371,9 +370,6 @@ def main():
         way, shots = configurations[dataset_name]
         model = models[way]
         for shot in sorted(set(shots)):
-            # Keep each small episode sparse unless an explicit k was requested.
-            # Symmetrization can add incoming edges beyond this outgoing count.
-            model.neighbors = args.neighbors if args.neighbors is not None else min(shot, 2)
             # Keep training the same model across stages, starting from the previous
             # stage's best weights; reset optimizer history for each new stage.
             optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=args.lr)
@@ -382,7 +378,7 @@ def main():
             checkpoint = args.output_dir / dataset_name / f"{shot}-shot-best.pt"
             checkpoint.parent.mkdir(parents=True, exist_ok=True)
             best = -1.0
-            print(f"Training {dataset_name}, {shot}-shot ({args.epochs} epochs, k={model.neighbors})", flush=True)
+            print(f"Training {dataset_name}, {shot}-shot ({args.epochs} epochs, fully connected graph)", flush=True)
             for epoch in range(1, args.epochs + 1):
                 model.train()
                 total_loss = correct = 0
@@ -409,7 +405,7 @@ def main():
                 if accuracy > best:
                     best = accuracy
                     torch.save({"model_state_dicts": {way: model.state_dict()},
-                                "configurations": stage_configurations, "neighbors": model.neighbors,
+                                "configurations": stage_configurations,
                                 "epoch": epoch, "dataset_names": [dataset_name],
                                 "pretrained": not args.no_pretrained}, checkpoint)
             # Load only tensors/primitive metadata from our own checkpoint, never from untrusted sources.
