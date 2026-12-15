@@ -131,7 +131,7 @@ class AGFSL(nn.Module):
         RF, fusion_weights = self.AGF(RL2, RL3, RL4)
         RFAM = self.feature_adaptation_module(RF)
         RCAM = self.CAM(RFAM)
-        RA = self.ATT(RF)
+        RA = self.ATT(RCAM)
         return RA
 
     def forward(self, dataset, resnet18fe):
