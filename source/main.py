@@ -27,7 +27,20 @@ def run_one_episode(model, loader, backbone, optimizer=None, episode=None):
         query_episode = model(query, backbone)
         logits, classes = model.class_logits(query_episode['feature'], support_episode)
         targets = torch.as_tensor(np.searchsorted(classes, query_episode['label']), dtype=torch.long, device=logits.device)
-        loss = F.cross_entropy(logits, targets)
+        ce_loss = F.cross_entropy(logits, targets)
+        support_features = support_episode['feature']
+        support_labels = np.asarray(support_episode['label'])
+        prototypes = []
+        for cls in np.unique(support_labels):
+            cls_mask = support_labels == cls
+            prototypes.append(support_features[cls_mask].mean(dim=0))
+        prototypes = torch.stack(prototypes)
+        query_features = query_episode['feature'].mean(dim=(1, 2)) if query_episode['feature'].ndim == 4 else query_episode['feature']
+        query_features = F.normalize(query_features, dim=-1)
+        prototypes = F.normalize(prototypes, dim=-1)
+        targets_proto = torch.as_tensor(np.searchsorted(classes, query_episode['label']), dtype=torch.long, device=prototypes.device)
+        mse_loss = F.mse_loss(query_features, prototypes[targets_proto])
+        loss = ce_loss + mse_loss
         if optimizer is not None:
             optimizer.zero_grad()
             loss.backward()
