@@ -26,7 +26,11 @@ def run_one_episode(model, loader, backbone, optimizer=None, episode=None):
         support_episode = model(support, backbone)
         query_episode = model(query, backbone)
         logits, classes = model.class_logits(query_episode['feature'], support_episode)
-        targets = torch.as_tensor(np.searchsorted(classes, query_episode['label']), dtype=torch.long, device=logits.device)
+        class_to_idx = {c: i for i, c in enumerate(classes)}
+        targets = torch.as_tensor(
+            [class_to_idx[l] for l in query_episode['label']],
+            dtype=torch.long, device=logits.device
+        )
         loss = F.cross_entropy(logits, targets)
         if optimizer is not None:
             optimizer.zero_grad()

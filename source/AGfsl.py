@@ -144,7 +144,7 @@ class AGFSL(nn.Module):
             ))
             labels.append(row.label)
         return {
-            'feature': torch.cat(features, dim=0),
+            'feature': torch.cat(features, dim=0).mean(dim=(1, 2)),
             'label': np.asarray(labels),
         }
 
@@ -171,10 +171,6 @@ class AGFSL(nn.Module):
             raise ValueError("temperature must be positive")
         support = support_episode['feature']
         labels = np.asarray(support_episode['label'])
-        if query_features.ndim == 4:
-            query_features = query_features.mean(dim=(1, 2))
-        if support.ndim == 4:
-            support = support.mean(dim=(1, 2))
         classes, class_ids = np.unique(labels, return_inverse=True)
         query_features = F.normalize(query_features, dim=-1)
         support = F.normalize(support, dim=-1)
@@ -289,7 +285,6 @@ class AGFSL(nn.Module):
         highest = max(prl.values())
         key, highest = max(prl.items(), key=lambda kv: kv[1])
         return key, highest
-
 
     def predict(self, query_dataset, support_episode, resnet18fe):
         with torch.no_grad():
