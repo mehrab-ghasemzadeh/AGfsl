@@ -148,23 +148,40 @@ class AGFSL(nn.Module):
             'label': np.asarray(labels),
         }
 
+    # def class_logits(self, query_features, support_episode, temperature=0.1):
+    #     """Differentiable, class-balanced cosine scores for an episode."""
+    #     if temperature <= 0:
+    #         raise ValueError("temperature must be positive")
+    #     support = support_episode['feature']
+    #     labels = np.asarray(support_episode['label'])
+    #     print(query_features.shape)
+    #     query_features = query_features.mean(dim=(1, 2))
+    #     support = support.mean(dim=(1, 2))
+    #     classes, class_ids = np.unique(labels, return_inverse=True)
+    #     query_features = F.normalize(query_features, dim=-1)
+    #     support = F.normalize(support, dim=-1)
+    #     similarities = (query_features @ support.T) / temperature
+    #     logits = torch.stack([
+    #         torch.logsumexp(similarities[:, class_ids == index], dim=1) - math.log(int((class_ids == index).sum()))
+    #         for index in range(len(classes))
+    #     ], dim=1)
+    #     return logits, classes
     def class_logits(self, query_features, support_episode, temperature=0.1):
-        """Differentiable, class-balanced cosine scores for an episode."""
         if temperature <= 0:
             raise ValueError("temperature must be positive")
         support = support_episode['feature']
         labels = np.asarray(support_episode['label'])
-        # Global Average Pooling: [N, 7, 7, 512] -> [N, 512]
-        query_features = query_features.mean(dim=(1, 2))
-        support = support.mean(dim=(1, 2))
+        if query_features.ndim == 4:
+            query_features = query_features.mean(dim=(1, 2))
+        if support.ndim == 4:
+            support = support.mean(dim=(1, 2))
         classes, class_ids = np.unique(labels, return_inverse=True)
-        # Cosine similarity
         query_features = F.normalize(query_features, dim=-1)
         support = F.normalize(support, dim=-1)
         similarities = (query_features @ support.T) / temperature
-        # Class-balanced logits
         logits = torch.stack([
-            torch.logsumexp(similarities[:, class_ids == index], dim=1) - math.log(int((class_ids == index).sum()))
+            torch.logsumexp(similarities[:, class_ids == index], dim=1)
+            - math.log(int((class_ids == index).sum()))
             for index in range(len(classes))
         ], dim=1)
         return logits, classes
