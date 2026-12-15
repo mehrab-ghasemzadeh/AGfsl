@@ -144,7 +144,7 @@ class AGFSL(nn.Module):
             ))
             labels.append(row.label)
         return {
-            'feature': torch.cat(features, dim=0).mean(dim=(1, 2)),
+            'feature': torch.cat(features, dim=0),
             'label': np.asarray(labels),
         }
 
