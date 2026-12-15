@@ -31,10 +31,6 @@ def open_image(src, root=None):
 #         w3 = weights[:, 2:3]
 #         r_fused = w1 * r1 + w2 * r2 + w3 * r3
 #         return r_fused
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
 
 class AdaptiveGatingFusion(nn.Module):
     def __init__(self, channels=512, num_inputs=3):
@@ -87,12 +83,9 @@ class AGFSL(nn.Module):
         # self.AGF = AdaptiveGatedFusion(channels=512)
         self.AGF = AdaptiveGatingFusion()
         self.ATT = Attention(dim=512)
-
         self.pool = nn.AdaptiveAvgPool2d((7, 7))
-
         self.CAM_l1 = nn.Linear(512, 384)
         self.CAM_l2 = nn.Linear(384, 512)
-
         self.root = root
         self.device = device
 
@@ -106,7 +99,6 @@ class AGFSL(nn.Module):
         avg_vec = self.CAM_l2(avg_vec)
         max_vec = self.CAM_l1(max_vec)
         max_vec = self.CAM_l2(max_vec)
-
         return torch.sigmoid(max_vec + avg_vec)
 
     def apply_channel_weights(self, features, weights):
@@ -136,13 +128,10 @@ class AGFSL(nn.Module):
         RL2 = self.l2(RL2)
         RL3 = self.l3(RL3)
         RL4 = self.l4(RL4)
-        # print(RL2.shape, RL3.shape, RL4.shape)
         RF, fusion_weights = self.AGF(RL2, RL3, RL4)
-        # print(RF.shape)
-        # print(fusion_weights)
         RFAM = self.feature_adaptation_module(RF)
+        RCAM = self.CAM(RFAM)
         RA = self.ATT(RF)
-        # print(RA.shape)
         return RA
 
     def forward(self, dataset, resnet18fe):
@@ -165,12 +154,17 @@ class AGFSL(nn.Module):
             raise ValueError("temperature must be positive")
         support = support_episode['feature']
         labels = np.asarray(support_episode['label'])
+        # Global Average Pooling: [N, 7, 7, 512] -> [N, 512]
+        query_features = query_features.mean(dim=(1, 2))
+        support = support.mean(dim=(1, 2))
         classes, class_ids = np.unique(labels, return_inverse=True)
-        similarities = F.normalize(query_features, dim=1) @ F.normalize(support, dim=1).T
-        similarities = similarities / temperature
+        # Cosine similarity
+        query_features = F.normalize(query_features, dim=-1)
+        support = F.normalize(support, dim=-1)
+        similarities = (query_features @ support.T) / temperature
+        # Class-balanced logits
         logits = torch.stack([
-            torch.logsumexp(similarities[:, class_ids == index], dim=1)
-            - math.log(int((class_ids == index).sum()))
+            torch.logsumexp(similarities[:, class_ids == index], dim=1) - math.log(int((class_ids == index).sum()))
             for index in range(len(classes))
         ], dim=1)
         return logits, classes
