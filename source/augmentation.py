@@ -63,15 +63,6 @@ class ImageAugmenter:
         }
 
     def augment(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Augment every row in `df`; return a new dataframe.
-
-        The output has a SINGLE path column (`image_col`, i.e. `image_path` by
-        default) that holds, for every row, the path of the image that row now
-        refers to: the original path for `"original"` rows, and the saved
-        augmented file's path for augmented rows. The `augmentation` column
-        marks which variant each row is, and `source_row` records the index of
-        the originating row in the input dataframe.
-        """
         if self.image_col not in df.columns:
             raise ValueError(f"Dataframe must contain a {self.image_col!r} column.")
         self.out_dir.mkdir(parents=True, exist_ok=True)
