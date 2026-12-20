@@ -154,7 +154,9 @@ class AGFSL(nn.Module):
             module.train()
             module.requires_grad_(True)
         optimizer = torch.optim.AdamW([p for m in modules for p in m.parameters()], lr=self.lr)
+        history = []
         for epoch in range(self.epochs_per_layer):
+            losses, correct = [], 0
             for i in torch.randperm(len(labels)).tolist():
                 optimizer.zero_grad(set_to_none=True)
                 # Recompute detached prototypes after each parameter update.
@@ -172,9 +174,13 @@ class AGFSL(nn.Module):
                     sims = F.cosine_similarity(R.detach(), prototypes, dim=-1)
                     probs = sims.softmax(dim=0)
                     pred = probs.argmax().item()
+                losses.append(loss.item())
+                correct += int(pred == labels[i].item())
                 print(f'Layer {layer+2} | Epoch {epoch+1} | Sample {i} | True {labels[i].item()} | Pred {pred} | Loss {loss.item():.4f}')
+            history.append({"loss": sum(losses) / len(losses), "accuracy": correct / len(losses)})
         self.eval()
         self.requires_grad_(False)
+        return history
 
     @torch.no_grad()
     def _predict_layer(self, support_maps, query_maps, labels, classes, layer):
@@ -214,11 +220,13 @@ class AGFSL(nn.Module):
                 progressive = ProgressiveResNet18(num_classes=self.way, checkpoint_dir=directory, device=self.device, train_full_layer=False)
                 for layer in range(3):
                     stage = layer + 2
-                    progressive.train_layer(stage, loader, epochs=self.backbone_epochs, lr=self.lr)
+                    backbone_history = progressive.train_layer(stage, loader, epochs=self.backbone_epochs, lr=self.lr)
                     progressive.load_for_eval(stage)
                     extractor = create_feature_extractor(progressive.model, return_nodes={f'layer{stage}': 'R'}).eval()
                     support_maps = self._extract_maps(support, extractor, root)
-                    self._train_refinement(support_maps, labels, layer, criterion)
+                    refinement_history = self._train_refinement(support_maps, labels, layer, criterion)
                     query_maps = self._extract_maps(query, extractor, root)
                     results[f'layer{stage}'] = self._predict_layer(support_maps, query_maps, labels, classes, layer)
+                    results[f'layer{stage}']['backbone_history'] = backbone_history
+                    results[f'layer{stage}']['refinement_history'] = refinement_history
         return results

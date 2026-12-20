@@ -1,0 +1,18 @@
+{
+    "root": "/home/mehrab/work/paper/v01/datasets",
+    "train_dataset": "all",
+    "test_dataset": "all",
+    "way": 5,
+    "shot": 5,
+    "query_per_class": 15,
+    "train_episodes": 100,
+    "test_episodes": 20,
+    "backbone_epochs": 5,
+    "lr": 0.0001,
+    "seed": 42,
+    "epochs_per_layer": 5,
+    "batch_size": 8,
+    "device": "cuda",
+    "output_dir": "results",
+    "no_augmentation": false
+}
